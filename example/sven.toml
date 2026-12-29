@@ -1,0 +1,6 @@
+[package]
+name = "json_example"
+version = "0.1.0"
+
+[dependencies]
+sven_json = ".."

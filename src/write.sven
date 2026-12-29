@@ -1,0 +1,336 @@
+import std.string;
+import "parse.sven";
+
+namespace sven_json {
+    using std::string;
+
+    i64 hex_value(u8 c)
+        requires(('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F'))
+        ensures(0 <= result && result <= 15)
+    {
+        if ('0' <= c && c <= '9') {
+            return (c - '0') as i64;
+        }
+        if ('a' <= c && c <= 'f') {
+            return (c - 'a') as i64 + 10;
+        }
+        return (c - 'A') as i64 + 10;
+    }
+
+    // The code unit of four hex digits at pos, or -1.
+    i64 hex4(const u8[] text, i64 pos)
+        requires(0 <= pos && pos <= text.len)
+        ensures(-1 <= result && result <= 65535)
+        ensures(result >= 0 ==> pos + 4 <= text.len)
+    {
+        if (text.len - pos < 4) {
+            return -1;
+        }
+        i64 value = 0;
+        for (i64 i in 0..4)
+            invariant(0 <= value && value <= 65535)
+            invariant(i == 0 ==> value == 0)
+            invariant(i == 1 ==> value <= 15)
+            invariant(i == 2 ==> value <= 255)
+            invariant(i == 3 ==> value <= 4095)
+        {
+            if (!is_hex(text[pos + i])) {
+                return -1;
+            }
+            value = value * 16 + hex_value(text[pos + i]);
+        }
+        return value;
+    }
+
+    // Appends the UTF-8 encoding of a Unicode scalar value.
+    bool write_code_point(String& out, i64 code)
+        requires(0 <= code && code <= 1114111)
+        ensures(out.length >= old(out.length))
+        ensures(forall(i in 0..old(out.length): out.data[i] == old(out.data[i])))
+    {
+        if (code < 128) {
+            return out.push(code as u8);
+        }
+        if (code < 2048) {
+            if (!out.push((192 + code / 64) as u8)) {
+                return false;
+            }
+            return out.push((128 + code % 64) as u8);
+        }
+        if (code < 65536) {
+            if (!out.push((224 + code / 4096) as u8) || !out.push((128 + code / 64 % 64) as u8)) {
+                return false;
+            }
+            return out.push((128 + code % 64) as u8);
+        }
+        if (!out.push((240 + code / 262144) as u8) || !out.push((128 + code / 4096 % 64) as u8)) {
+            return false;
+        }
+        if (!out.push((128 + code / 64 % 64) as u8)) {
+            return false;
+        }
+        return out.push((128 + code % 64) as u8);
+    }
+
+    // Appends the decoded contents of a JSON string (without quotes), as returned by Document::raw.
+    // False on a bad escape, a lone surrogate or when `out` is full; `out` then holds a partial result.
+    bool decode_string(const u8[] raw, String& out)
+        ensures(out.length >= old(out.length))
+    {
+        i64 begin = out.length;
+        i64 at = 0;
+        while (at < raw.len)
+            invariant(0 <= at && at <= raw.len)
+            invariant(out.length >= begin)
+            decreases(raw.len - at)
+        {
+            u8 c = raw[at];
+            if (c != '\\') {
+                if (!out.push(c)) {
+                    return false;
+                }
+                at++;
+            } else {
+                if (raw.len - at < 2) {
+                    return false;
+                }
+                u8 e = raw[at + 1];
+                at += 2;
+                if (e == 'u') {
+                    i64 code = hex4(raw, at);
+                    if (code < 0 || (56320 <= code && code <= 57343)) {
+                        return false;
+                    }
+                    at += 4;
+                    if (55296 <= code && code <= 56319) {
+                        if (raw.len - at < 6 || raw[at] != '\\' || raw[at + 1] != 'u') {
+                            return false;
+                        }
+                        i64 low = hex4(raw, at + 2);
+                        if (low < 56320 || low > 57343) {
+                            return false;
+                        }
+                        code = 65536 + (code - 55296) * 1024 + (low - 56320);
+                        at += 6;
+                    }
+                    if (!write_code_point(out, code)) {
+                        return false;
+                    }
+                } else {
+                    u8 plain = e;
+                    if (e == 'b') {
+                        plain = 8;
+                    } else if (e == 'f') {
+                        plain = 12;
+                    } else if (e == 'n') {
+                        plain = '\n';
+                    } else if (e == 'r') {
+                        plain = '\r';
+                    } else if (e == 't') {
+                        plain = '\t';
+                    } else if (e != '"' && e != '\\' && e != '/') {
+                        return false;
+                    }
+                    if (!out.push(plain)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    u8 hex_digit(u8 value)
+        requires(value < 16)
+        ensures(('0' <= result && result <= '9') || ('a' <= result && result <= 'f') || ('A' <= result && result <= 'F'))
+        ensures(result >= 32)
+    {
+        return value < 10 ? '0' + value : 'a' + (value - 10);
+    }
+
+    // Appends one byte of string content, escaped. Never emits a raw control byte.
+    bool write_escaped_byte(String& out, u8 c)
+        ensures(out.length >= old(out.length))
+        ensures(forall(i in 0..old(out.length): out.data[i] == old(out.data[i])))
+        ensures(forall(i in old(out.length)..out.length: out.data[i] >= 32))
+    {
+        if (c == '"' || c == '\\') {
+            if (!out.push('\\')) {
+                return false;
+            }
+            return out.push(c);
+        }
+        if (c >= 32) {
+            return out.push(c);
+        }
+        if (!out.push('\\') || !out.push('u') || !out.push('0') || !out.push('0')) {
+            return false;
+        }
+        if (!out.push(hex_digit(c / 16))) {
+            return false;
+        }
+        return out.push(hex_digit(c % 16));
+    }
+
+    // Appends `value` as a quoted JSON string. False if it is not UTF-8 or `out` is full.
+    bool write_string(String& out, const u8[] value)
+        ensures(out.length >= old(out.length))
+        ensures(forall(i in old(out.length)..out.length: out.data[i] >= 32))
+        ensures(result ==> out.length >= old(out.length) + 2 && out.data[old(out.length)] == '"' && out.data[out.length - 1] == '"')
+    {
+        i64 begin = out.length;
+        if (!out.push('"')) {
+            return false;
+        }
+        i64 at = 0;
+        while (at < value.len)
+            invariant(0 <= at && at <= value.len)
+            invariant(out.length >= begin + 1 && out.data[begin] == '"')
+            invariant(forall(i in begin..out.length: out.data[i] >= 32))
+            decreases(value.len - at)
+        {
+            i64 size = utf8_length(value, at);
+            if (size == 0) {
+                return false;
+            }
+            i64 stop = at + size;
+            while (at < stop)
+                invariant(0 <= at && at <= stop && stop <= value.len)
+                invariant(out.length >= begin + 1 && out.data[begin] == '"')
+                invariant(forall(i in begin..out.length: out.data[i] >= 32))
+                decreases(stop - at)
+            {
+                if (!write_escaped_byte(out, value[at])) {
+                    return false;
+                }
+                at++;
+            }
+        }
+        return out.push('"');
+    }
+
+    bool write_int(String& out, i64 value)
+        ensures(out.length >= old(out.length))
+    {
+        i64 begin = out.length;
+        if (value < 0 && !out.push('-')) {
+            return false;
+        }
+        // digits of the non-positive value, so that the lowest i64 needs no special case
+        i64 rest = value > 0 ? -value : value;
+        i64 scale = 1;
+        while (rest / scale <= -10)
+            invariant(rest <= 0 && 1 <= scale)
+            invariant(rest / scale <= 0)
+            decreases(-(rest / scale))
+        {
+            scale *= 10;
+        }
+        while (scale > 0)
+            invariant(0 <= scale && rest <= 0)
+            invariant(out.length >= begin)
+            decreases(scale)
+        {
+            i64 digit = -(rest / scale % 10);
+            if (!(0 <= digit && digit <= 9)) {
+                return false;
+            }
+            if (!out.push('0' + digit as u8)) {
+                return false;
+            }
+            scale /= 10;
+        }
+        return true;
+    }
+
+    // Appends the document as compact JSON. Strings and numbers are copied as they were written.
+    bool serialize(const Document& doc, const u8[] text, String& out)
+        requires(text.len == doc.source_length)
+        ensures(out.length >= old(out.length))
+    {
+        i64 begin = out.length;
+        if (text.len <= std::string::MAX_CAPACITY - begin) {
+            out.reserve(begin + text.len);
+        }
+        i64 current = -1;
+        bool first = true;
+        for (i64 i in 0..doc.count)
+            invariant(-1 <= current && current < i)
+            invariant(out.length >= begin)
+        {
+            i64 parent = doc.parents[i];
+            while (current > parent)
+                invariant(-1 <= current && current < i)
+                invariant(out.length >= begin)
+                decreases(current + 1)
+            {
+                if (!out.push(doc.kinds[current] is Kind::Object ? '}' : ']')) {
+                    return false;
+                }
+                current = doc.parents[current];
+                first = false;
+            }
+            if (!first && !out.push(',')) {
+                return false;
+            }
+            if (doc.key_starts[i] >= 0) {
+                if (!out.push('"') || !write_raw(out, text[doc.key_starts[i]..doc.key_ends[i]])
+                    || !out.push('"') || !out.push(':')) {
+                    return false;
+                }
+            }
+            first = false;
+            if (doc.kinds[i] is Kind::Object || doc.kinds[i] is Kind::Array) {
+                if (!out.push(doc.kinds[i] is Kind::Object ? '{' : '[')) {
+                    return false;
+                }
+                current = i;
+                first = true;
+            } else if (doc.kinds[i] is Kind::Text) {
+                if (!out.push('"') || !write_raw(out, text[doc.starts[i]..doc.ends[i]]) || !out.push('"')) {
+                    return false;
+                }
+            } else if (!write_raw(out, text[doc.starts[i]..doc.ends[i]])) {
+                return false;
+            }
+        }
+        while (current >= 0)
+            invariant(-1 <= current && current < doc.count)
+            invariant(out.length >= begin)
+            decreases(current + 1)
+        {
+            if (!out.push(doc.kinds[current] is Kind::Object ? '}' : ']')) {
+                return false;
+            }
+            current = doc.parents[current];
+        }
+        return true;
+    }
+
+    bool write_raw(String& out, const u8[] text)
+        ensures(out.length >= old(out.length))
+    {
+        i64 begin = out.length;
+        if (text.len > std::string::MAX_CAPACITY - begin) {
+            return false;
+        }
+        i64 need = begin + text.len;
+        if (need > out.data.len) {
+            i64 capacity = out.data.len * 2;
+            if (capacity < need) {
+                capacity = need;
+            }
+            if (capacity > std::string::MAX_CAPACITY) {
+                capacity = std::string::MAX_CAPACITY;
+            }
+            out.reserve(capacity);
+        }
+        for (i64 i in 0..text.len)
+            invariant(out.length == begin && need == begin + text.len && need <= out.data.len)
+        {
+            out.data[begin + i] = text[i];
+        }
+        out.length = need;
+        return true;
+    }
+}

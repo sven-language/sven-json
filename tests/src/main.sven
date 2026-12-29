@@ -1,0 +1,151 @@
+// Per case on stdin: capacity, integer, key (length, bytes), text (length, bytes).
+// Prints one line that exercises the whole public API.
+import std.io;
+import std.string;
+import sven_json;
+using std::string;
+
+bool read_bytes(u8[] out) diverges {
+    for (i64 i in 0..out.len) {
+        i32 code = std::io::getchar();
+        if (code < 0 || code > 255) {
+            return false;
+        }
+        out[i] = code as u8;
+    }
+    return true;
+}
+
+void dump(const String& s) {
+    print(" =");
+    for (i64 i in 0..s.length) {
+        print(s.data[i], ".");
+    }
+}
+
+void node(const sven_json::Document& doc, const u8[] text, const u8[] key, i64 i)
+    requires(text.len == doc.source_length && 0 <= i && i < doc.count)
+{
+    i64 kind = 5;
+    if (doc.kinds[i] is sven_json::Kind::Null) {
+        kind = 0;
+    } else if (doc.kinds[i] is sven_json::Kind::Bool) {
+        kind = 1;
+    } else if (doc.kinds[i] is sven_json::Kind::Number) {
+        kind = 2;
+    } else if (doc.kinds[i] is sven_json::Kind::Text) {
+        kind = 3;
+    } else if (doc.kinds[i] is sven_json::Kind::Array) {
+        kind = 4;
+    }
+    print(" N", kind, ",", doc.parents[i], ",", doc.starts[i], ",", doc.ends[i], ",", doc.key_starts[i], ",",
+        doc.key_ends[i]);
+
+    print(" C");
+    i64 child = doc.next_child(i, i);
+    while (child >= 0)
+        invariant(-1 <= child && child < doc.count)
+        decreases(child < 0 ? 0 : doc.count - child)
+    {
+        print(child, ".");
+        child = doc.next_child(i, child);
+    }
+
+    print(" F", doc.find(text, i, key));
+
+    i64 number = 77;
+    bool got_number = doc.get_i64(text, i, number);
+    bool flag = false;
+    bool got_flag = doc.get_bool(text, i, flag);
+    print(" V", got_number ? 1 : 0, ",", number, ",", got_flag ? 1 : 0, ",", flag ? 1 : 0);
+
+    if (doc.kinds[i] is sven_json::Kind::Text) {
+        String out = String::create(4);
+        bool ok = sven_json::decode_string(text[doc.starts[i]..doc.ends[i]], out);
+        if (ok) {
+            dump(out);
+        } else {
+            print(" =BAD");
+        }
+        delete out.data;
+    }
+}
+
+void run(sven_json::Document& doc, const u8[] text, const u8[] key, i64 integer) {
+    // a previous parse must leave nothing behind
+    sven_json::Status first = sven_json::parse(key, doc);
+    sven_json::Status status = sven_json::parse(text, doc);
+    if (status is sven_json::Status::Ok) {
+        print("O ", doc.count);
+        for (i64 i in 0..doc.count)
+            invariant(text.len == doc.source_length)
+        {
+            node(doc, text, key, i);
+        }
+        String out = String::create(1);
+        if (out.push('#') && sven_json::serialize(doc, text, out)) {
+            print(" S");
+            dump(out);
+        }
+        delete out.data;
+    } else if (status is sven_json::Status::Full) {
+        print("F");
+    } else {
+        print("S");
+    }
+
+    // writer and decoder on arbitrary bytes
+    String w = String::create(1);
+    bool pushed = w.push('#');
+    bool written = sven_json::write_string(w, text);
+    print(" W", written ? 1 : 0);
+    if (written) {
+        dump(w);
+    }
+    delete w.data;
+
+    String d = String::create(1);
+    bool decoded = sven_json::decode_string(text, d);
+    print(" D", decoded ? 1 : 0);
+    if (decoded) {
+        dump(d);
+    }
+    delete d.data;
+
+    String n = String::create(1);
+    if (sven_json::write_int(n, integer)) {
+        print(" I");
+        dump(n);
+    }
+    delete n.data;
+    println();
+}
+
+void main() diverges {
+    i64 cases = 0;
+    if (!std::io::read_i64(cases) || cases < 0 || cases > 100000) {
+        return;
+    }
+    for (i64 c in 0..cases) {
+        i64 capacity = 0;
+        i64 integer = 0;
+        i64 key_length = 0;
+        if (!std::io::read_i64(capacity) || capacity < 0 || capacity > 2000 || !std::io::read_i64(integer)
+            || !std::io::read_i64(key_length) || key_length < 0 || key_length > 20000) {
+            return;
+        }
+        own u8[] key = new u8[key_length](0);
+        bool have_key = read_bytes(key[0..key_length]);
+        i64 length = 0;
+        if (have_key && std::io::read_i64(length) && length >= 0 && length <= 20000) {
+            own u8[] text = new u8[length](0);
+            if (read_bytes(text[0..length])) {
+                sven_json::Document doc = sven_json::Document::create(capacity);
+                run(doc, text[0..length], key[0..key_length], integer);
+                sven_json::destroy(doc);
+            }
+            delete text;
+        }
+        delete key;
+    }
+}

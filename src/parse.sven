@@ -1,0 +1,568 @@
+import std.text;
+import std.string;
+
+namespace sven_json {
+    using std::string;
+
+    enum Kind { Null, Bool, Number, Text, Array, Object }
+
+    enum Status { Ok, Syntax, Full }
+
+    const i64 MAX_NODES = 100000;
+
+    bool is_space(u8 c)
+        ensures(result == (c == ' ' || c == '\t' || c == '\n' || c == '\r'))
+    {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    bool is_hex(u8 c)
+        ensures(result == (('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')))
+    {
+        return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F');
+    }
+
+    i64 skip_space(const u8[] text, i64 pos)
+        requires(0 <= pos && pos <= text.len)
+        ensures(pos <= result && result <= text.len)
+        ensures(forall(i in pos..result: text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r'))
+    {
+        i64 at = pos;
+        while (at < text.len && is_space(text[at]))
+            invariant(pos <= at && at <= text.len)
+            invariant(forall(i in pos..at: text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r'))
+            decreases(text.len - at)
+        {
+            at++;
+        }
+        return at;
+    }
+
+    bool is_tail(const u8[] text, i64 pos)
+        requires(0 <= pos && pos < text.len)
+        ensures(result == (128 <= text[pos] && text[pos] <= 191))
+    {
+        return 128 <= text[pos] && text[pos] <= 191;
+    }
+
+    // Length of the well-formed UTF-8 sequence at pos (RFC 3629), or 0.
+    i64 utf8_length(const u8[] text, i64 pos)
+        requires(0 <= pos && pos < text.len)
+        ensures(0 <= result && result <= 4)
+        ensures(result <= text.len - pos)
+        ensures(text[pos] < 128 ==> result == 1)
+        ensures(result >= 2 ==> text[pos + 1] >= 128)
+        ensures(result >= 3 ==> text[pos + 2] >= 128)
+        ensures(result == 4 ==> text[pos + 3] >= 128)
+    {
+        u8 lead = text[pos];
+        if (lead < 128) {
+            return 1;
+        }
+        i64 size = 0;
+        u8 low = 128;
+        u8 high = 191;
+        if (194 <= lead && lead <= 223) {
+            size = 2;
+        } else if (224 <= lead && lead <= 239) {
+            size = 3;
+            if (lead == 224) {
+                low = 160;
+            }
+            if (lead == 237) {
+                high = 159;
+            }
+        } else if (240 <= lead && lead <= 244) {
+            size = 4;
+            if (lead == 240) {
+                low = 144;
+            }
+            if (lead == 244) {
+                high = 143;
+            }
+        } else {
+            return 0;
+        }
+        if (size > text.len - pos) {
+            return 0;
+        }
+        if (text[pos + 1] < low || text[pos + 1] > high) {
+            return 0;
+        }
+        if (size >= 3 && !is_tail(text, pos + 2)) {
+            return 0;
+        }
+        if (size == 4 && !is_tail(text, pos + 3)) {
+            return 0;
+        }
+        return size;
+    }
+
+    bool is_plain(u8 c)
+        ensures(result ==> c >= 32)
+    {
+        return c >= 32 && c < 128 && c != '"' && c != '\\';
+    }
+
+    i64 skip_plain(const u8[] text, i64 pos)
+        requires(0 <= pos && pos <= text.len)
+        ensures(pos <= result && result <= text.len)
+        ensures(forall(i in pos..result: text[i] >= 32))
+    {
+        i64 at = pos;
+        while (at < text.len && is_plain(text[at]))
+            invariant(pos <= at && at <= text.len)
+            invariant(forall(i in pos..at: text[i] >= 32))
+            decreases(text.len - at)
+        {
+            at++;
+        }
+        return at;
+    }
+
+    // pos is at the opening quote. Returns the position after the closing quote, or -1.
+    i64 scan_string(const u8[] text, i64 pos)
+        requires(0 <= pos && pos < text.len && text[pos] == '"')
+        ensures(result == -1 || (pos + 2 <= result && result <= text.len))
+        ensures(result != -1 ==> text[result - 1] == '"')
+        ensures(result != -1 ==> forall(i in pos + 1..result - 1: text[i] >= 32))
+    {
+        i64 at = pos + 1;
+        while (at < text.len)
+            invariant(pos + 1 <= at && at <= text.len)
+            invariant(forall(i in pos + 1..at: text[i] >= 32))
+            decreases(text.len - at)
+        {
+            u8 c = text[at];
+            if (c >= 32 && c < 128 && c != '"' && c != '\\') {
+                at = skip_plain(text, at + 1);
+            } else if (c == '"') {
+                return at + 1;
+            } else if (c < 32) {
+                return -1;
+            } else if (c == '\\') {
+                if (text.len - at < 2) {
+                    return -1;
+                }
+                u8 e = text[at + 1];
+                if (e == 'u') {
+                    if (text.len - at < 6) {
+                        return -1;
+                    }
+                    if (!is_hex(text[at + 2]) || !is_hex(text[at + 3]) || !is_hex(text[at + 4]) || !is_hex(text[at + 5])) {
+                        return -1;
+                    }
+                    at += 6;
+                } else if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                    at += 2;
+                } else {
+                    return -1;
+                }
+            } else {
+                i64 size = utf8_length(text, at);
+                if (size == 0) {
+                    return -1;
+                }
+                at += size;
+            }
+        }
+        return -1;
+    }
+
+    i64 skip_digits(const u8[] text, i64 pos)
+        requires(0 <= pos && pos <= text.len)
+        ensures(pos <= result && result <= text.len)
+        ensures(forall(i in pos..result: '0' <= text[i] && text[i] <= '9'))
+    {
+        i64 at = pos;
+        while (at < text.len && std::text::is_digit(text[at]))
+            invariant(pos <= at && at <= text.len)
+            invariant(forall(i in pos..at: '0' <= text[i] && text[i] <= '9'))
+            decreases(text.len - at)
+        {
+            at++;
+        }
+        return at;
+    }
+
+    // RFC 8259 number. Returns the position after it, or -1.
+    i64 scan_number(const u8[] text, i64 pos)
+        requires(0 <= pos && pos < text.len)
+        ensures(result == -1 || (pos < result && result <= text.len))
+    {
+        i64 at = pos;
+        if (text[at] == '-') {
+            at++;
+        }
+        if (at == text.len || !std::text::is_digit(text[at])) {
+            return -1;
+        }
+        if (text[at] == '0') {
+            at++;
+        } else {
+            at = skip_digits(text, at + 1);
+        }
+        if (at < text.len && text[at] == '.') {
+            i64 end = skip_digits(text, at + 1);
+            if (end == at + 1) {
+                return -1;
+            }
+            at = end;
+        }
+        if (at < text.len && (text[at] == 'e' || text[at] == 'E')) {
+            at++;
+            if (at < text.len && (text[at] == '+' || text[at] == '-')) {
+                at++;
+            }
+            i64 end = skip_digits(text, at);
+            if (end == at) {
+                return -1;
+            }
+            at = end;
+        }
+        return at;
+    }
+
+    i64 scan_word(const u8[] text, i64 pos, str word)
+        requires(0 <= pos && pos < text.len && word.len > 0 && word.len <= 5)
+        ensures(result == -1 || (result == pos + word.len && result <= text.len))
+        ensures(result != -1 ==> forall(i in 0..word.len: text[pos + i] == word[i]))
+    {
+        if (word.len > text.len - pos) {
+            return -1;
+        }
+        for (i64 i in 0..word.len)
+            invariant(forall(k in 0..i: text[pos + k] == word[k]))
+        {
+            if (text[pos + i] != word[i]) {
+                return -1;
+            }
+        }
+        return pos + word.len;
+    }
+
+    bool same_bytes(const u8[] lhs, const u8[] rhs)
+        ensures(result ==> lhs.len == rhs.len && forall(i in 0..lhs.len: lhs[i] == rhs[i]))
+        ensures(!result ==> lhs.len != rhs.len || exists(i in 0..lhs.len: lhs[i] != rhs[i]))
+    {
+        if (lhs.len != rhs.len) {
+            return false;
+        }
+        for (i64 i in 0..lhs.len)
+            invariant(forall(k in 0..i: lhs[k] == rhs[k]))
+        {
+            if (lhs[i] != rhs[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An optional '-' and digits only. False otherwise or on overflow; `out` is then unchanged.
+    bool parse_i64(const u8[] text, i64& out)
+        ensures(!result ==> out == old(out))
+    {
+        const i64 lowest = -9223372036854775808;
+        i64 at = 0;
+        bool negative = text.len > 0 && text[0] == '-';
+        if (negative) {
+            at = 1;
+        }
+        if (at == text.len) {
+            return false;
+        }
+        i64 value = 0;
+        while (at < text.len)
+            invariant(0 <= at && at <= text.len)
+            invariant(value <= 0)
+            decreases(text.len - at)
+        {
+            u8 c = text[at];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            i64 digit = (c - '0') as i64;
+            if (value < (lowest + digit) / 10) {
+                return false;
+            }
+            value = value * 10 - digit;
+            at++;
+        }
+        if (!negative && value == lowest) {
+            return false;
+        }
+        out = negative ? value : -value;
+        return true;
+    }
+
+    // A parsed tree in document order, one slot per value.
+    // starts..ends is the value in the source text; for strings, without the quotes.
+    // key_starts is -1 for a value that is not an object member.
+    struct Document {
+        own Kind[] kinds;
+        own i64[] parents;
+        own i64[] starts;
+        own i64[] ends;
+        own i64[] key_starts;
+        own i64[] key_ends;
+        i64 count;
+        i64 source_length;
+        invariant(0 <= count && count <= kinds.len && kinds.len <= MAX_NODES);
+        invariant(parents.len == kinds.len && starts.len == kinds.len && ends.len == kinds.len);
+        invariant(key_starts.len == kinds.len && key_ends.len == kinds.len);
+        invariant(0 <= source_length);
+        invariant(forall(i in 0..count: -1 <= parents[i] && parents[i] < i));
+        invariant(forall(i in 0..count: 0 <= starts[i] && starts[i] <= ends[i] && ends[i] <= source_length));
+        invariant(forall(i in 0..count: -1 <= key_starts[i] && key_starts[i] <= key_ends[i] && key_ends[i] <= source_length));
+
+        static Document create(i64 capacity)
+            requires(capacity >= 0 && capacity <= MAX_NODES)
+            ensures(result.count == 0 && result.kinds.len == capacity)
+        {
+            return Document{new Kind[capacity](Kind::Null), new i64[capacity](-1), new i64[capacity](0),
+                new i64[capacity](0), new i64[capacity](-1), new i64[capacity](-1), 0, 0};
+        }
+
+        void reset(i64 length)
+            requires(length >= 0)
+            ensures(count == 0 && source_length == length && kinds.len == old(kinds.len))
+        {
+            count = 0;
+            source_length = length;
+        }
+
+        void push(Kind kind, i64 parent, i64 start, i64 end, i64 key_start, i64 key_end)
+            requires(count < kinds.len)
+            requires(-1 <= parent && parent < count)
+            requires(0 <= start && start <= end && end <= source_length)
+            requires(-1 <= key_start && key_start <= key_end && key_end <= source_length)
+            ensures(count == old(count) + 1 && kinds.len == old(kinds.len) && source_length == old(source_length))
+            ensures(starts[old(count)] == start)
+            ensures(forall(i in 0..old(count): starts[i] == old(starts[i])))
+        {
+            kinds[count] = kind;
+            parents[count] = parent;
+            starts[count] = start;
+            ends[count] = end;
+            key_starts[count] = key_start;
+            key_ends[count] = key_end;
+            count++;
+        }
+
+        void close(i64 index, i64 end)
+            requires(0 <= index && index < count)
+            requires(starts[index] <= end && end <= source_length)
+            ensures(count == old(count) && kinds.len == old(kinds.len) && source_length == old(source_length))
+            ensures(forall(i in 0..count: starts[i] == old(starts[i])))
+        {
+            ends[index] = end;
+        }
+
+        // The next direct child of parent after index `after`, or -1. Pass after = parent to get the first one.
+        i64 next_child(i64 parent, i64 after) const
+            requires(-1 <= after && after < count)
+            ensures(result == -1 || (after < result && result < count && parents[result] == parent))
+            ensures(result != -1 ==> forall(i in after + 1..result: parents[i] != parent))
+            ensures(result == -1 ==> forall(i in after + 1..count: parents[i] != parent))
+        {
+            for (i64 i in after + 1..count)
+                invariant(forall(k in after + 1..i: parents[k] != parent))
+            {
+                if (parents[i] == parent) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        // The member of an object with this key, compared byte for byte with the escaped source. -1 if none.
+        i64 find(const u8[] text, i64 object, const u8[] key) const
+            requires(text.len == source_length && 0 <= object && object < count)
+            ensures(result == -1 || (object < result && result < count && parents[result] == object))
+            ensures(result != -1 ==> key_starts[result] >= 0 && key_ends[result] - key_starts[result] == key.len)
+            ensures(result != -1 ==> forall(k in 0..key.len: text[key_starts[result] + k] == key[k]))
+        {
+            for (i64 i in object + 1..count) {
+                if (parents[i] == object && key_starts[i] >= 0) {
+                    if (same_bytes(text[key_starts[i]..key_ends[i]], key)) {
+                        return i;
+                    }
+                }
+            }
+            return -1;
+        }
+
+        bool get_bool(const u8[] text, i64 index, bool& out) const
+            requires(text.len == source_length && 0 <= index && index < count)
+            ensures(result == (kinds[index] is Kind::Bool))
+            ensures(!result ==> out == old(out))
+        {
+            if (!(kinds[index] is Kind::Bool)) {
+                return false;
+            }
+            out = ends[index] > starts[index] && text[starts[index]] == 't';
+            return true;
+        }
+
+        // False for non-numbers, fractions, exponents and values outside i64.
+        bool get_i64(const u8[] text, i64 index, i64& out) const
+            requires(text.len == source_length && 0 <= index && index < count)
+            ensures(result ==> kinds[index] is Kind::Number)
+            ensures(!result ==> out == old(out))
+        {
+            if (!(kinds[index] is Kind::Number)) {
+                return false;
+            }
+            return parse_i64(text[starts[index]..ends[index]], out);
+        }
+    }
+
+    void destroy(Document doc) {
+        delete doc.kinds;
+        delete doc.parents;
+        delete doc.starts;
+        delete doc.ends;
+        delete doc.key_starts;
+        delete doc.key_ends;
+    }
+
+    enum State { Value, ValueOrClose, Key, KeyOrClose, AfterValue }
+
+    // Reads the string, number or literal at pos. Returns the position after it, or -1.
+    i64 scan_scalar(const u8[] text, i64 pos, Kind& kind, i64& start, i64& end)
+        requires(0 <= pos && pos < text.len)
+        ensures(result == -1 || (pos < result && result <= text.len))
+        ensures(result != -1 ==> pos <= start && start <= end && end <= result)
+    {
+        u8 c = text[pos];
+        i64 next = -1;
+        if (c == '"') {
+            next = scan_string(text, pos);
+            if (next != -1) {
+                kind = Kind::Text;
+                start = pos + 1;
+                end = next - 1;
+            }
+            return next;
+        }
+        if (c == 't') {
+            kind = Kind::Bool;
+            next = scan_word(text, pos, "true");
+        } else if (c == 'f') {
+            kind = Kind::Bool;
+            next = scan_word(text, pos, "false");
+        } else if (c == 'n') {
+            kind = Kind::Null;
+            next = scan_word(text, pos, "null");
+        } else {
+            kind = Kind::Number;
+            next = scan_number(text, pos);
+        }
+        if (next != -1) {
+            start = pos;
+            end = next;
+        }
+        return next;
+    }
+
+    // Parses a complete JSON text into doc.nodes, in document order.
+    Status parse(const u8[] text, Document& doc)
+        ensures(doc.kinds.len == old(doc.kinds.len))
+        ensures(doc.source_length == text.len)
+        ensures(result is Status::Ok ==> doc.count >= 1)
+    {
+        doc.reset(text.len);
+        i64 capacity = doc.kinds.len;
+        i64 pos = 0;
+        i64 current = -1;
+        i64 key_start = -1;
+        i64 key_end = -1;
+        State state = State::Value;
+        while (pos < text.len)
+            invariant(0 <= pos && pos <= text.len)
+            invariant(doc.source_length == text.len && doc.kinds.len == capacity)
+            invariant(-1 <= current && current < doc.count)
+            invariant(-1 <= key_start && key_start <= key_end && key_end <= text.len)
+            invariant(state is State::AfterValue ==> doc.count >= 1)
+            invariant(forall(i in 0..doc.count: doc.starts[i] <= pos))
+            decreases(text.len - pos)
+        {
+            pos = skip_space(text, pos);
+            if (pos == text.len) {
+                break;
+            }
+            u8 c = text[pos];
+            if (state is State::AfterValue) {
+                if (current == -1) {
+                    return Status::Syntax;
+                }
+                bool in_object = doc.kinds[current] is Kind::Object;
+                if (c == ',') {
+                    state = in_object ? State::Key : State::Value;
+                } else if ((in_object && c == '}') || (!in_object && c == ']')) {
+                    doc.close(current, pos + 1);
+                    current = doc.parents[current];
+                } else {
+                    return Status::Syntax;
+                }
+                pos++;
+            } else if ((state is State::KeyOrClose && c == '}') || (state is State::ValueOrClose && c == ']')) {
+                if (current == -1) {
+                    return Status::Syntax;
+                }
+                doc.close(current, pos + 1);
+                current = doc.parents[current];
+                state = State::AfterValue;
+                pos++;
+            } else if (state is State::Key || state is State::KeyOrClose) {
+                if (c != '"') {
+                    return Status::Syntax;
+                }
+                i64 end = scan_string(text, pos);
+                if (end == -1) {
+                    return Status::Syntax;
+                }
+                key_start = pos + 1;
+                key_end = end - 1;
+                i64 colon = skip_space(text, end);
+                if (colon == text.len || text[colon] != ':') {
+                    return Status::Syntax;
+                }
+                state = State::Value;
+                pos = colon + 1;
+            } else {
+                if (doc.count == doc.kinds.len) {
+                    return Status::Full;
+                }
+                i64 next = pos + 1;
+                i64 start = pos;
+                i64 end = pos;
+                i64 parent = current;
+                Kind kind = Kind::Null;
+                if (c == '{') {
+                    kind = Kind::Object;
+                    current = doc.count;
+                    state = State::KeyOrClose;
+                } else if (c == '[') {
+                    kind = Kind::Array;
+                    current = doc.count;
+                    state = State::ValueOrClose;
+                } else {
+                    next = scan_scalar(text, pos, kind, start, end);
+                    if (next == -1) {
+                        return Status::Syntax;
+                    }
+                    state = State::AfterValue;
+                }
+                doc.push(kind, parent, start, end, key_start, key_end);
+                key_start = -1;
+                key_end = -1;
+                pos = next;
+            }
+        }
+        if (state is State::AfterValue && current == -1) {
+            return Status::Ok;
+        }
+        return Status::Syntax;
+    }
+}

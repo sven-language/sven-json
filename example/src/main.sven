@@ -1,0 +1,55 @@
+import std.io;
+import std.string;
+import sven_json;
+using std::string;
+
+void print_string(const String& text) {
+    for (i64 i in 0..text.length) {
+        std::io::print_char(text.data[i]);
+    }
+}
+
+void read(const u8[] input) {
+    sven_json::Document doc = sven_json::Document::create(64);
+    if (sven_json::parse(input, doc) is sven_json::Status::Ok) {
+        i64 port = doc.find(input, 0, "port");
+        i64 value = 0;
+        if (port >= 0 && doc.get_i64(input, port, value)) {
+            println("port = ", value);
+        }
+        i64 tags = doc.find(input, 0, "tags");
+        if (tags >= 0) {
+            i64 item = doc.next_child(tags, tags);
+            while (item >= 0)
+                invariant(-1 <= item && item < doc.count)
+                invariant(input.len == doc.source_length)
+                decreases(item < 0 ? 0 : doc.count - item)
+            {
+                String out = String::create(16);
+                if (doc.kinds[item] is sven_json::Kind::Text
+                    && sven_json::decode_string(input[doc.starts[item]..doc.ends[item]], out)) {
+                    print("tag ");
+                    print_string(out);
+                    println();
+                }
+                delete out.data;
+                item = doc.next_child(tags, item);
+            }
+        }
+    }
+    sven_json::destroy(doc);
+}
+
+void main() {
+    read("{\"port\": 8080, \"tags\": [\"a\", \"b\\n\", []], \"on\": true}");
+
+    String out = String::create(16);
+    if (out.push('[') && sven_json::write_int(out, -9223372036854775808) && out.push(',')
+        && sven_json::write_int(out, 0) && out.push(',') && sven_json::write_int(out, 1000) && out.push(',')
+        && sven_json::write_int(out, 9223372036854775807) && out.push(',')
+        && sven_json::write_string(out, "q\" \\ \t end") && out.push(']')) {
+        print_string(out);
+        println();
+    }
+    delete out.data;
+}
