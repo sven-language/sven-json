@@ -4,7 +4,7 @@ JSON (RFC 8259) parser and writer in Sven. No recursion, no `extern`, no `diverg
 
 The repository is `sven-json`; the package and namespace are `sven_json`.
 
-Tested on Sven 0.1.3.
+Tested on Sven 0.1.4.
 
 ```toml
 [dependencies]
